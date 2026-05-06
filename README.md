@@ -1,8 +1,8 @@
-# Chroma Key Desktop Video Player
+# Live2D Desktop Video Player
 
 ![Demo](demo.gif)
 
-一个 Windows 桌面色键透明视频播放器，能够将视频中指定的背景色实时替换为透明，实现无边框悬浮在桌面上的效果。
+一个 Windows 桌面色键透明视频播放器，能够将视频中指定的背景色实时替换为透明，实现无边框悬浮在桌面上的效果。实现伪Live2D。
 
 ## 功能特性
 
