@@ -1,0 +1,36 @@
+# Build
+build/
+cmake-build-*/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Compiled
+*.exe
+*.pyd
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.a
+*.lib
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Test artifacts
+test_window.cpp
+test_window.exe
+
+# Third party (submodules)
+# third_party/googletest/
+# third_party/rapidcheck/
