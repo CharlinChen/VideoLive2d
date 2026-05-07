@@ -60,6 +60,9 @@ add_library(chroma_player_core STATIC
     src/audio_player.cpp
     src/layered_window.cpp
     src/playback_controller.cpp
+    src/frame_queue.cpp
+    src/decode_worker.cpp
+    src/preload_worker.cpp
 )
 
 target_include_directories(chroma_player_core PUBLIC
@@ -139,6 +142,7 @@ if(BUILD_TESTS)
         tests/test_playback_schedule.cpp
         tests/test_config.cpp
         tests/test_aspect_ratio.cpp
+        tests/test_frame_queue.cpp
     )
 
     target_link_libraries(chroma_player_tests PRIVATE
@@ -149,5 +153,7 @@ if(BUILD_TESTS)
     )
 
     include(GoogleTest)
-    gtest_discover_tests(chroma_player_tests)
+    gtest_discover_tests(chroma_player_tests
+        DISCOVERY_MODE PRE_TEST
+    )
 endif()
