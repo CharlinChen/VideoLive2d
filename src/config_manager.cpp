@@ -3,6 +3,7 @@
 #include <fstream>
 #include <string>
 #include <cstdlib>
+#include <cstdio>
 
 namespace chroma_player {
 
@@ -95,6 +96,31 @@ bool ConfigManager::load(const std::string& configPath) {
         }
         if (win.contains("y") && win["y"].is_number_integer()) {
             config_.windowY = win["y"].get<int>();
+        }
+    }
+
+    // Parse buffer section
+    if (j.contains("buffer") && j["buffer"].is_object()) {
+        const auto& buf = j["buffer"];
+
+        if (buf.contains("preload_frames") && buf["preload_frames"].is_number_integer()) {
+            int val = buf["preload_frames"].get<int>();
+            if (val <= 0) {
+                fprintf(stderr, "[WARNING] buffer.preload_frames is %d (invalid), using default %d\n",
+                        val, config_.buffer.preloadFrames);
+            } else {
+                config_.buffer.preloadFrames = val;
+            }
+        }
+
+        if (buf.contains("queue_capacity") && buf["queue_capacity"].is_number_integer()) {
+            int val = buf["queue_capacity"].get<int>();
+            if (val <= 0) {
+                fprintf(stderr, "[WARNING] buffer.queue_capacity is %d (invalid), using default %d\n",
+                        val, config_.buffer.queueCapacity);
+            } else {
+                config_.buffer.queueCapacity = val;
+            }
         }
     }
 

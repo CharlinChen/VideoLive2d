@@ -18,6 +18,9 @@
 #include "chroma_player/audio_player.h"
 #include "chroma_player/layered_window.h"
 #include "chroma_player/playback_schedule.h"
+#include "chroma_player/frame_queue.h"
+#include "chroma_player/decode_worker.h"
+#include "chroma_player/preload_worker.h"
 
 namespace chroma_player {
 
@@ -25,7 +28,9 @@ enum class PlaybackState {
     Idle,
     PlayingDefault,
     PlayingCustom,
-    PingPong
+    PingPong,
+    WaitingForPreload,
+    WaitingForDefault
 };
 
 struct PlayRequest {
@@ -59,6 +64,8 @@ private:
     void handleDefaultPlayback();
     void handleCustomPlayback();
     void handlePingPongPlayback();
+    void handleWaitingForPreload();
+    void handleWaitingForDefault();
 
     // Transition handling
     bool hasPendingRequest();
@@ -91,6 +98,15 @@ private:
     std::unique_ptr<LayeredWindow> window_;
     std::unique_ptr<ConfigManager> configManager_;
 
+    // Buffered playback components
+    std::unique_ptr<FrameQueue> frameQueue_;
+    std::unique_ptr<DecodeWorker> decodeWorker_;
+    std::unique_ptr<PreloadWorker> preloadWorker_;
+    std::unique_ptr<PreloadWorker> defaultPreloader_;
+
+    // Last frame cache (displayed when queue is empty)
+    DecodedFrame lastFrame_;
+
     // Frame buffer
     std::vector<uint8_t> frameBuffer_;
 
@@ -122,6 +138,9 @@ private:
     bool csInitialized_ = false;
 #endif
     std::optional<PlayRequest> pendingRequest_;
+
+    // Pending request stored during preload wait
+    PlayRequest preloadingRequest_;
 
     // Audio state
     bool audioActive_ = false;

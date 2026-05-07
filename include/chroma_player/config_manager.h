@@ -10,6 +10,11 @@ enum class TransitionMode {
     WaitForEnd
 };
 
+struct BufferConfig {
+    int preloadFrames = 5;    // Number of frames to preload before transition
+    int queueCapacity = 10;   // Frame queue capacity
+};
+
 struct AppConfig {
     std::string defaultVideoPath;
     ChromaKeyConfig chromaKey;
@@ -18,6 +23,7 @@ struct AppConfig {
     int windowHeight = 480;
     int windowX = 100;
     int windowY = 100;
+    BufferConfig buffer;
 };
 
 class ConfigManager {

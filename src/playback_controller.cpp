@@ -74,12 +74,32 @@ bool PlaybackController::initialize(const std::string& configPath) {
     // Allocate audio buffer
     audioBuffer_.resize(AUDIO_BUFFER_SIZE);
 
+    // Initialize buffered playback components
+    frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
+    decodeWorker_ = std::make_unique<DecodeWorker>();
+    preloadWorker_ = std::make_unique<PreloadWorker>(config.buffer.preloadFrames);
+    defaultPreloader_ = std::make_unique<PreloadWorker>(config.buffer.preloadFrames);
+
     running_ = true;
     return true;
 }
 
 void PlaybackController::shutdown() {
     running_ = false;
+
+    // Stop buffered playback components
+    if (decodeWorker_) {
+        decodeWorker_->stop();
+    }
+    if (preloadWorker_) {
+        preloadWorker_->cancel();
+    }
+    if (defaultPreloader_) {
+        defaultPreloader_->cancel();
+    }
+    if (frameQueue_) {
+        frameQueue_->shutdown();
+    }
 
     stopAudio();
 
@@ -135,10 +155,14 @@ void PlaybackController::startDefaultPlayback() {
     int h = defaultVideoDecoder_->getHeight();
     frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
 
+    // Start the decode worker to fill the frame queue from the default video
+    decodeWorker_->setLooping(true);
+    decodeWorker_->start(defaultVideoDecoder_.get(), frameQueue_.get());
+
     state_ = PlaybackState::PlayingDefault;
     lastFrameTime_ = std::chrono::steady_clock::now();
     defaultVideoAtEnd_ = false;
-    
+
     std::cout << "Starting playback loop..." << std::endl;
 }
 
@@ -205,6 +229,14 @@ void PlaybackController::runLoop() {
         case PlaybackState::PingPong:
             handlePingPongPlayback();
             break;
+
+        case PlaybackState::WaitingForPreload:
+            handleWaitingForPreload();
+            break;
+
+        case PlaybackState::WaitingForDefault:
+            handleWaitingForDefault();
+            break;
         }
     }
 }
@@ -212,7 +244,6 @@ void PlaybackController::runLoop() {
 PlaybackState PlaybackController::getState() const {
     return state_;
 }
-
 
 // --- State Handlers ---
 
@@ -226,28 +257,29 @@ void PlaybackController::handleDefaultPlayback() {
         }
     }
 
-    // Decode and render next frame from default video
-    int w = defaultVideoDecoder_->getWidth();
-    int h = defaultVideoDecoder_->getHeight();
+    // Pop frame from queue instead of direct decode
+    DecodedFrame frame;
+    if (frameQueue_->pop(frame)) {
+        lastFrame_ = std::move(frame);
+    }
+    // If queue is empty, use lastFrame_ (Requirement 2.3: hold last frame)
 
-    if (!defaultVideoDecoder_->getNextFrame(frameBuffer_.data(), w, h)) {
-        // End of video - loop from beginning (Requirement 3.2)
-        defaultVideoDecoder_->seekToFrame(0);
-        if (!defaultVideoDecoder_->getNextFrame(frameBuffer_.data(), w, h)) {
-            // Can't decode at all, go idle
-            state_ = PlaybackState::Idle;
-            return;
-        }
-        defaultVideoAtEnd_ = true;
-    } else {
-        defaultVideoAtEnd_ = false;
+    if (lastFrame_.empty()) {
+        // No frame available yet, wait briefly
+#ifdef _WIN32
+        Sleep(1);
+#endif
+        return;
     }
 
+    int w = lastFrame_.width;
+    int h = lastFrame_.height;
+
     // Apply chroma key
-    renderer_->processFrame(frameBuffer_.data(), w, h);
+    renderer_->processFrame(lastFrame_.data.data(), w, h);
 
     // Update window
-    window_->updateFrame(frameBuffer_.data(), w, h);
+    window_->updateFrame(lastFrame_.data.data(), w, h);
 
     // Frame timing
     sleepUntilNextFrame();
@@ -270,6 +302,7 @@ void PlaybackController::handleCustomPlayback() {
     // Check if total duration elapsed (no ping-pong case)
     if (!currentSchedule_.hasPingPong && elapsed >= currentSchedule_.totalDuration) {
         // Custom playback complete, resume default
+        // Audio continues independently - not stopped here
         resumeDefaultPlayback();
         return;
     }
@@ -278,39 +311,37 @@ void PlaybackController::handleCustomPlayback() {
     if (hasPendingRequest() && shouldTransitionNow()) {
         auto req = takePendingRequest();
         if (req) {
-            stopAudio();
+            // Only stop audio if new request specifies a new audio path
+            if (!req->audioPath.empty()) {
+                stopAudio();
+            }
             startCustomVideo(*req);
             return;
         }
     }
 
-    // Decode next frame
-    int w = videoDecoder_->getWidth();
-    int h = videoDecoder_->getHeight();
+    // Pop frame from queue instead of direct decode
+    DecodedFrame frame;
+    if (frameQueue_->pop(frame)) {
+        lastFrame_ = std::move(frame);
+    }
+    // If queue is empty, use lastFrame_ (Requirement 2.3)
 
-    if (!videoDecoder_->getNextFrame(frameBuffer_.data(), w, h)) {
-        // End of video - loop if we still have loops remaining
-        currentLoop_++;
-        if (currentLoop_ < currentSchedule_.completeLoops) {
-            videoDecoder_->seekToFrame(0);
-            if (!videoDecoder_->getNextFrame(frameBuffer_.data(), w, h)) {
-                resumeDefaultPlayback();
-                return;
-            }
-        } else if (currentSchedule_.hasPingPong) {
-            startPingPong();
-            return;
-        } else {
-            resumeDefaultPlayback();
-            return;
-        }
+    if (lastFrame_.empty()) {
+#ifdef _WIN32
+        Sleep(1);
+#endif
+        return;
     }
 
+    int w = lastFrame_.width;
+    int h = lastFrame_.height;
+
     // Apply chroma key
-    renderer_->processFrame(frameBuffer_.data(), w, h);
+    renderer_->processFrame(lastFrame_.data.data(), w, h);
 
     // Update window
-    window_->updateFrame(frameBuffer_.data(), w, h);
+    window_->updateFrame(lastFrame_.data.data(), w, h);
 
     // Feed audio if active
     if (audioActive_) {
@@ -324,10 +355,10 @@ void PlaybackController::handleCustomPlayback() {
 void PlaybackController::handlePingPongPlayback() {
     // Check if we've gone through all ping-pong frames
     if (pingPongFrameIndex_ >= pingPongFrames_.size()) {
-        // Ping-pong complete (Requirement 7.5: resume default)
-        stopAudio();
+        // Ping-pong complete - resume default
+        // Audio continues independently - not stopped here
         pingPongFrameCache_.clear();
-        pingPongFrameCache_.shrink_to_fit();  // Actually free memory
+        pingPongFrameCache_.shrink_to_fit();
         resumeDefaultPlayback();
         return;
     }
@@ -336,11 +367,23 @@ void PlaybackController::handlePingPongPlayback() {
     if (hasPendingRequest() && shouldTransitionNow()) {
         auto req = takePendingRequest();
         if (req) {
-            stopAudio();
+            // Only stop audio if new request specifies a new audio path
+            if (!req->audioPath.empty()) {
+                stopAudio();
+            }
             pingPongFrameCache_.clear();
             pingPongFrameCache_.shrink_to_fit();
             startCustomVideo(*req);
             return;
+        }
+    }
+
+    // Start preloading default video when ping-pong is nearing completion (Requirement 3.2)
+    size_t framesRemaining = pingPongFrames_.size() - pingPongFrameIndex_;
+    if (framesRemaining <= 10 && !defaultPreloader_->isReady() && !defaultPreloader_->hasFailed()) {
+        const auto& config = configManager_->getConfig();
+        if (!config.defaultVideoPath.empty()) {
+            defaultPreloader_->startPreload(config.defaultVideoPath);
         }
     }
 
@@ -360,7 +403,7 @@ void PlaybackController::handlePingPongPlayback() {
     // Update window
     window_->updateFrame(frameBuffer_.data(), w, h);
 
-    // Feed audio if still active (Requirement 8.3: continue audio during ping-pong)
+    // Feed audio if still active
     if (audioActive_) {
         feedAudio();
     }
@@ -371,6 +414,180 @@ void PlaybackController::handlePingPongPlayback() {
     sleepUntilNextFrame();
 }
 
+void PlaybackController::handleWaitingForPreload() {
+    // Continue rendering last frame while waiting (Requirement 1.2)
+    if (!lastFrame_.empty()) {
+        int w = lastFrame_.width;
+        int h = lastFrame_.height;
+        renderer_->processFrame(lastFrame_.data.data(), w, h);
+        window_->updateFrame(lastFrame_.data.data(), w, h);
+    }
+
+    // Check if preload is ready
+    if (preloadWorker_->isReady()) {
+        if (preloadWorker_->hasFailed()) {
+            // Preload failed - report error and stay with current content (Requirement 1.4)
+            PreloadResult result = preloadWorker_->takeResult();
+            std::cerr << "Preload failed: " << result.errorMessage << std::endl;
+            // Return to previous state (default playback)
+            state_ = PlaybackState::PlayingDefault;
+            return;
+        }
+
+        // Preload succeeded - transfer to buffered playback
+        PreloadResult result = preloadWorker_->takeResult();
+
+        // Stop current decode worker
+        decodeWorker_->stop();
+
+        // Reset the frame queue (re-create since shutdown was called by stop)
+        const auto& config = configManager_->getConfig();
+        frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
+
+        // Transfer pre-decoded frames into the queue
+        for (auto& frame : result.frames) {
+            frameQueue_->push(std::move(frame));
+        }
+
+        // Transfer the opened decoder to our videoDecoder_
+        videoDecoder_ = std::move(result.decoder);
+
+        // Update frame timing
+        if (result.fps > 0) {
+            frameDuration_ = 1.0 / result.fps;
+        }
+
+        // Resize frame buffer for new video dimensions
+        frameBuffer_.resize(static_cast<size_t>(result.width) * result.height * 4);
+
+        // Calculate playback schedule
+        double videoDuration = videoDecoder_->getDuration();
+        currentSchedule_ = PlaybackScheduleCalculator::calculate(
+            videoDuration, preloadingRequest_.durationSeconds, result.fps);
+
+        // Reset loop tracking
+        currentLoop_ = 0;
+        customStartTime_ = std::chrono::steady_clock::now();
+
+        // Start decode worker with the new decoder (non-looping for custom video)
+        decodeWorker_->setLooping(false);
+        decodeWorker_->start(videoDecoder_.get(), frameQueue_.get());
+
+        // Start audio only if a new audio path is specified
+        if (!preloadingRequest_.audioPath.empty()) {
+            stopAudio();  // Stop previous audio before starting new one
+            startAudio(preloadingRequest_.audioPath);
+        }
+        // If audioPath is empty, current audio continues playing
+
+        state_ = PlaybackState::PlayingCustom;
+        lastFrameTime_ = std::chrono::steady_clock::now();
+        return;
+    }
+
+    // Check for new requests that override the current preload
+    if (hasPendingRequest()) {
+        auto req = takePendingRequest();
+        if (req) {
+            preloadWorker_->cancel();
+            startCustomVideo(*req);
+            return;
+        }
+    }
+
+    sleepUntilNextFrame();
+}
+
+void PlaybackController::handleWaitingForDefault() {
+    // Continue rendering last frame while waiting
+    if (!lastFrame_.empty()) {
+        int w = lastFrame_.width;
+        int h = lastFrame_.height;
+        renderer_->processFrame(lastFrame_.data.data(), w, h);
+        window_->updateFrame(lastFrame_.data.data(), w, h);
+    }
+
+    // Check if default preload is ready
+    if (defaultPreloader_->isReady()) {
+        if (defaultPreloader_->hasFailed()) {
+            // Fallback: open default video synchronously
+            PreloadResult result = defaultPreloader_->takeResult();
+            std::cerr << "Default preload failed: " << result.errorMessage << std::endl;
+
+            // Fall back to synchronous open
+            const auto& config = configManager_->getConfig();
+            if (!defaultVideoDecoder_->isOpen()) {
+                defaultVideoDecoder_->open(config.defaultVideoPath);
+            }
+            if (defaultVideoDecoder_->isOpen()) {
+                defaultVideoDecoder_->seekToFrame(0);
+                double fps = defaultVideoDecoder_->getFrameRate();
+                if (fps > 0) frameDuration_ = 1.0 / fps;
+
+                int w = defaultVideoDecoder_->getWidth();
+                int h = defaultVideoDecoder_->getHeight();
+                frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
+
+                frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
+                decodeWorker_->setLooping(true);
+                decodeWorker_->start(defaultVideoDecoder_.get(), frameQueue_.get());
+
+                state_ = PlaybackState::PlayingDefault;
+            } else {
+                state_ = PlaybackState::Idle;
+            }
+            lastFrameTime_ = std::chrono::steady_clock::now();
+            return;
+        }
+
+        // Preload succeeded
+        PreloadResult result = defaultPreloader_->takeResult();
+
+        // Stop current decode worker
+        decodeWorker_->stop();
+
+        // Reset the frame queue
+        const auto& config = configManager_->getConfig();
+        frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
+
+        // Transfer pre-decoded frames into the queue (Requirement 3.2)
+        for (auto& frame : result.frames) {
+            frameQueue_->push(std::move(frame));
+        }
+
+        // Transfer the opened decoder
+        defaultVideoDecoder_ = std::move(result.decoder);
+
+        // Update frame timing
+        if (result.fps > 0) {
+            frameDuration_ = 1.0 / result.fps;
+        }
+
+        int w = defaultVideoDecoder_->getWidth();
+        int h = defaultVideoDecoder_->getHeight();
+        frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
+
+        // Start decode worker with default decoder (looping)
+        decodeWorker_->setLooping(true);
+        decodeWorker_->start(defaultVideoDecoder_.get(), frameQueue_.get());
+
+        state_ = PlaybackState::PlayingDefault;
+        lastFrameTime_ = std::chrono::steady_clock::now();
+        return;
+    }
+
+    // Check for new play requests while waiting for default
+    if (hasPendingRequest()) {
+        auto req = takePendingRequest();
+        if (req) {
+            defaultPreloader_->cancel();
+            startCustomVideo(*req);
+            return;
+        }
+    }
+
+    sleepUntilNextFrame();
+}
 
 // --- Transition Handling ---
 
@@ -404,53 +621,31 @@ bool PlaybackController::shouldTransitionNow() {
 }
 
 void PlaybackController::startCustomVideo(const PlayRequest& request) {
+    // Store the request for use when preload completes
+    preloadingRequest_ = request;
+
+    // Stop current decode worker before preloading
+    decodeWorker_->stop();
+
     // Close previous custom video if any
     videoDecoder_->close();
 
-    // Try to open the new video
-    if (!videoDecoder_->open(request.videoPath)) {
-        std::cerr << "Failed to open video: " << request.videoPath << std::endl;
-        // Stay in current state (Requirement 4.3)
-        return;
-    }
+    // Launch PreloadWorker instead of synchronous open (Requirement 1.1)
+    preloadWorker_->startPreload(request.videoPath);
 
-    // Calculate playback schedule
-    double videoDuration = videoDecoder_->getDuration();
-    double fps = videoDecoder_->getFrameRate();
-
-    if (fps > 0) {
-        frameDuration_ = 1.0 / fps;
-    }
-
-    currentSchedule_ = PlaybackScheduleCalculator::calculate(
-        videoDuration, request.durationSeconds, fps);
-
-    // Allocate frame buffer for new video dimensions
-    int w = videoDecoder_->getWidth();
-    int h = videoDecoder_->getHeight();
-    frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
-
-    // Reset loop tracking
-    currentLoop_ = 0;
-    customStartTime_ = std::chrono::steady_clock::now();
-
-    // Start audio if provided (Requirement 8.1)
-    if (!request.audioPath.empty()) {
-        startAudio(request.audioPath);
-    }
-
-    state_ = PlaybackState::PlayingCustom;
-    lastFrameTime_ = std::chrono::steady_clock::now();
+    state_ = PlaybackState::WaitingForPreload;
 }
 
 void PlaybackController::startPingPong() {
+    // Stop the decode worker since ping-pong uses cached frames
+    decodeWorker_->stop();
+
     // Generate the ping-pong frame sequence
     double fps = videoDecoder_->getFrameRate();
     pingPongFrames_ = PlaybackScheduleCalculator::generatePingPongFrameSequence(
         currentSchedule_.pingPongDuration, fps);
 
     // Pre-decode only the frames needed for the reverse portion
-    // The forward portion plays normally, reverse portion uses cache
     int w = videoDecoder_->getWidth();
     int h = videoDecoder_->getHeight();
     size_t frameSize = static_cast<size_t>(w) * h * 4;
@@ -481,10 +676,54 @@ void PlaybackController::resumeDefaultPlayback() {
     // Close custom video decoder
     videoDecoder_->close();
 
-    // Stop audio (default video plays without audio - Requirement 8.4)
-    stopAudio();
+    // Audio continues independently - not stopped on video transition
 
-    // Check if default video is still open
+    // Check if default preloader has a result ready (Requirement 3.2)
+    if (defaultPreloader_->isReady() && !defaultPreloader_->hasFailed()) {
+        PreloadResult result = defaultPreloader_->takeResult();
+
+        // Reset the frame queue
+        const auto& config = configManager_->getConfig();
+        frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
+
+        // Transfer pre-decoded frames into the queue
+        for (auto& frame : result.frames) {
+            frameQueue_->push(std::move(frame));
+        }
+
+        // Transfer the opened decoder
+        defaultVideoDecoder_ = std::move(result.decoder);
+
+        double fps = defaultVideoDecoder_->getFrameRate();
+        if (fps > 0) frameDuration_ = 1.0 / fps;
+
+        int w = defaultVideoDecoder_->getWidth();
+        int h = defaultVideoDecoder_->getHeight();
+        frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
+
+        // Start decode worker with default decoder (looping)
+        decodeWorker_->setLooping(true);
+        decodeWorker_->start(defaultVideoDecoder_.get(), frameQueue_.get());
+
+        state_ = PlaybackState::PlayingDefault;
+        lastFrameTime_ = std::chrono::steady_clock::now();
+        return;
+    }
+
+    // If preloader is still working, enter waiting state
+    if (!defaultPreloader_->isReady() && !defaultPreloader_->hasFailed()) {
+        // Check if we already started preloading
+        const auto& config = configManager_->getConfig();
+        if (!config.defaultVideoPath.empty()) {
+            // Start preloading if not already started
+            defaultPreloader_->startPreload(config.defaultVideoPath);
+        }
+        state_ = PlaybackState::WaitingForDefault;
+        lastFrameTime_ = std::chrono::steady_clock::now();
+        return;
+    }
+
+    // Fallback: synchronous open
     if (!defaultVideoDecoder_->isOpen()) {
         const auto& config = configManager_->getConfig();
         if (!config.defaultVideoPath.empty()) {
@@ -493,17 +732,20 @@ void PlaybackController::resumeDefaultPlayback() {
     }
 
     if (defaultVideoDecoder_->isOpen()) {
-        // Seek to beginning for clean restart
         defaultVideoDecoder_->seekToFrame(0);
 
         double fps = defaultVideoDecoder_->getFrameRate();
-        if (fps > 0) {
-            frameDuration_ = 1.0 / fps;
-        }
+        if (fps > 0) frameDuration_ = 1.0 / fps;
 
         int w = defaultVideoDecoder_->getWidth();
         int h = defaultVideoDecoder_->getHeight();
         frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
+
+        // Reset the frame queue and start decode worker
+        const auto& config = configManager_->getConfig();
+        frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
+        decodeWorker_->setLooping(true);
+        decodeWorker_->start(defaultVideoDecoder_.get(), frameQueue_.get());
 
         state_ = PlaybackState::PlayingDefault;
     } else {
@@ -552,7 +794,7 @@ void PlaybackController::feedAudio() {
     if (bytesRead > 0) {
         audioPlayer_->submitBuffer(audioBuffer_.data(), bytesRead);
     } else {
-        // Audio ended naturally (Requirement 8.2: stop without looping)
+        // Audio ended naturally
         audioActive_ = false;
     }
 }
