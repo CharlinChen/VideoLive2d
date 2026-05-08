@@ -12,6 +12,8 @@
 - **Python 接口** — 通过 Python 脚本控制播放，支持指定视频/音频/时长
 - **乒乓球式往返播放** — 播放结束时平滑回到第一帧，无缝切换回默认视频
 - **音频同步播放** — 支持与视频同步播放音频文件
+- **无缝视频切换** — 后台预加载 + 帧队列缓冲，视频切换零卡顿
+- **异步帧缓冲** — 生产者-消费者模式，后台解码线程持续填充帧队列，渲染线程从队列取帧
 
 ## 构建
 
@@ -79,6 +81,10 @@ chroma_player.stop()
         "height": 800,
         "x": 200,
         "y": 200
+    },
+    "buffer": {
+        "preload_frames": 10,
+        "queue_capacity": 15
     }
 }
 ```
@@ -90,6 +96,21 @@ chroma_player.stop()
 | `chroma_key.tolerance` | 颜色容差，越大匹配范围越广 |
 | `transition_mode` | 切换模式：`immediate`（立即）或 `wait`（等当前循环结束） |
 | `window` | 窗口初始尺寸和位置 |
+| `buffer.preload_frames` | 切换视频时预加载的帧数（默认 5） |
+| `buffer.queue_capacity` | 帧队列容量，越大越平滑但占用更多内存（默认 10） |
+
+## 架构
+
+```
+渲染线程: MainLoop → pop(FrameQueue) → ChromaKey → LayeredWindow
+解码线程: DecodeWorker → decode(VideoDecoder) → push(FrameQueue)
+预加载线程: PreloadWorker → open + decode N frames → 就绪信号
+```
+
+视频切换流程：
+1. 收到播放请求 → 后台 PreloadWorker 打开新视频并预解码 N 帧
+2. 当前视频继续正常播放（wait 模式等循环结束，immediate 模式立即切换）
+3. 预加载就绪 → 帧队列切换到新视频数据源，首帧立即显示
 
 ## 项目结构
 
