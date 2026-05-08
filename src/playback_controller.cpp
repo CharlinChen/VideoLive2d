@@ -101,6 +101,11 @@ void PlaybackController::shutdown() {
         frameQueue_->shutdown();
     }
 
+    // Join ping-pong cache thread if running
+    if (pingPongCacheThread_.joinable()) {
+        pingPongCacheThread_.join();
+    }
+
     stopAudio();
 
     if (videoDecoder_) {
@@ -162,6 +167,7 @@ void PlaybackController::startDefaultPlayback() {
     state_ = PlaybackState::PlayingDefault;
     lastFrameTime_ = std::chrono::steady_clock::now();
     defaultVideoAtEnd_ = false;
+    waitPreloadStarted_ = false;
 
     std::cout << "Starting playback loop..." << std::endl;
 }
@@ -248,13 +254,70 @@ PlaybackState PlaybackController::getState() const {
 // --- State Handlers ---
 
 void PlaybackController::handleDefaultPlayback() {
-    // Check for pending play requests
-    if (hasPendingRequest() && shouldTransitionNow()) {
-        auto req = takePendingRequest();
-        if (req) {
-            startCustomVideo(*req);
-            return;
+    // Check if a loop just completed (for wait mode)
+    if (decodeWorker_->didLoopComplete()) {
+        defaultVideoAtEnd_ = true;
+    }
+
+    // In wait mode, start preloading the next video as soon as we have a pending request
+    // so that frames are ready by the time the current loop ends
+    if (transitionMode_ == TransitionMode::WaitForEnd && hasPendingRequest() && !waitPreloadStarted_) {
+        lockMutex();
+        if (pendingRequest_.has_value()) {
+            preloadWorker_->startPreload(pendingRequest_->videoPath);
+            waitPreloadStarted_ = true;
+            // Disable looping so decode worker stops at end of current loop
+            // instead of seeking back to frame 0 and pushing new-loop frames
+            decodeWorker_->setLooping(false);
         }
+        unlockMutex();
+    }
+
+    // Check for pending play requests - transition when loop ends
+    if (hasPendingRequest() && shouldTransitionNow()) {
+        // In wait mode with early preloading: only transition after queue is drained
+        // to ensure we render all tail frames of the current loop
+        if (waitPreloadStarted_ && !frameQueue_->empty()) {
+            // Don't transition yet — fall through to drain the queue below
+        } else {
+            auto req = takePendingRequest();
+            if (req) {
+                defaultVideoAtEnd_ = false;
+                preloadingRequest_ = *req;
+                decodeWorker_->stop();
+                videoDecoder_->close();
+                if (waitPreloadStarted_) {
+                    // Preload already in progress (started early), just wait for it
+                    state_ = PlaybackState::WaitingForPreload;
+                    waitPreloadStarted_ = false;
+                } else {
+                    // Start preload now (immediate mode)
+                    preloadWorker_->startPreload(req->videoPath);
+                    state_ = PlaybackState::WaitingForPreload;
+                }
+                return;
+            }
+        }
+    }
+
+    // If we've started preloading and the loop completed, the decode worker has
+    // stopped producing frames (looping was disabled). Continue draining the queue
+    // to render all remaining tail frames, then hold the true last frame.
+    if (waitPreloadStarted_ && defaultVideoAtEnd_) {
+        // Keep popping remaining frames from queue (tail of current loop)
+        DecodedFrame frame;
+        if (frameQueue_->pop(frame)) {
+            lastFrame_ = std::move(frame);
+        }
+        // Render current lastFrame_ (either freshly popped or the true last frame)
+        if (!lastFrame_.empty()) {
+            int w = lastFrame_.width;
+            int h = lastFrame_.height;
+            renderer_->processFrame(lastFrame_.data.data(), w, h);
+            window_->updateFrame(lastFrame_.data.data(), w, h);
+        }
+        sleepUntilNextFrame();
+        return;
     }
 
     // Pop frame from queue instead of direct decode
@@ -293,17 +356,53 @@ void PlaybackController::handleCustomPlayback() {
     // Check if we've reached the point where ping-pong should start
     double loopsDuration = currentSchedule_.completeLoops * videoDecoder_->getDuration();
 
-    if (currentSchedule_.hasPingPong && elapsed >= loopsDuration) {
-        // Time to start ping-pong
-        startPingPong();
-        return;
+    // Start pre-caching ping-pong frames in background when approaching ping-pong start
+    if (currentSchedule_.hasPingPong && !pingPongCacheReady_ && !pingPongCacheThread_.joinable()) {
+        double timeUntilPingPong = loopsDuration - elapsed;
+        // Start pre-caching 2 seconds before ping-pong (or immediately if less than 2s remain)
+        if (timeUntilPingPong <= 2.0) {
+            startPingPongCacheAsync();
+        }
     }
 
-    // Check if total duration elapsed (no ping-pong case)
-    if (!currentSchedule_.hasPingPong && elapsed >= currentSchedule_.totalDuration) {
-        // Custom playback complete, resume default
-        // Audio continues independently - not stopped here
-        resumeDefaultPlayback();
+    // Determine when the custom video's last loop should end
+    double endTime = currentSchedule_.hasPingPong ? loopsDuration : currentSchedule_.totalDuration;
+
+    // When approaching the end, disable looping to prevent next-loop frames in queue
+    // and start preloading the default video for seamless return
+    if (!customEndApproaching_ && (endTime - elapsed) <= 1.0) {
+        decodeWorker_->setLooping(false);
+        customEndApproaching_ = true;
+        // Start preloading default video for seamless resume
+        if (!defaultPreloader_->isReady() && !defaultPreloader_->hasFailed()) {
+            const auto& config = configManager_->getConfig();
+            if (!config.defaultVideoPath.empty()) {
+                defaultPreloader_->startPreload(config.defaultVideoPath);
+            }
+        }
+    }
+
+    // Check if it's time to transition (ping-pong or resume default)
+    if (elapsed >= endTime) {
+        // Drain remaining frames from queue before transitioning
+        // (decode worker stopped looping, so these are all tail frames)
+        DecodedFrame frame;
+        while (frameQueue_->pop(frame)) {
+            lastFrame_ = std::move(frame);
+        }
+
+        if (currentSchedule_.hasPingPong) {
+            // Wait for ping-pong cache if it's still building
+            if (pingPongCacheThread_.joinable()) {
+                pingPongCacheThread_.join();
+            }
+            customEndApproaching_ = false;
+            startPingPong();
+        } else {
+            // Custom playback complete, resume default
+            customEndApproaching_ = false;
+            resumeDefaultPlayback();
+        }
         return;
     }
 
@@ -469,8 +568,9 @@ void PlaybackController::handleWaitingForPreload() {
         currentLoop_ = 0;
         customStartTime_ = std::chrono::steady_clock::now();
 
-        // Start decode worker with the new decoder (non-looping for custom video)
-        decodeWorker_->setLooping(false);
+        // Start decode worker with the new decoder
+        // Loop the video since duration may exceed video length (completeLoops > 1)
+        decodeWorker_->setLooping(true);
         decodeWorker_->start(videoDecoder_.get(), frameQueue_.get());
 
         // Start audio only if a new audio path is specified
@@ -481,6 +581,7 @@ void PlaybackController::handleWaitingForPreload() {
         // If audioPath is empty, current audio continues playing
 
         state_ = PlaybackState::PlayingCustom;
+        customEndApproaching_ = false;
         lastFrameTime_ = std::chrono::steady_clock::now();
         return;
     }
@@ -624,6 +725,12 @@ void PlaybackController::startCustomVideo(const PlayRequest& request) {
     // Store the request for use when preload completes
     preloadingRequest_ = request;
 
+    // Clean up any in-progress ping-pong cache thread
+    if (pingPongCacheThread_.joinable()) {
+        pingPongCacheThread_.join();
+    }
+    pingPongCacheReady_ = false;
+
     // Stop current decode worker before preloading
     decodeWorker_->stop();
 
@@ -640,6 +747,24 @@ void PlaybackController::startPingPong() {
     // Stop the decode worker since ping-pong uses cached frames
     decodeWorker_->stop();
 
+    // Check if ping-pong cache was pre-built in background
+    if (pingPongCacheReady_) {
+        // Cache already prepared — start immediately
+        pingPongFrameIndex_ = 0;
+        pingPongStartTime_ = std::chrono::steady_clock::now();
+        state_ = PlaybackState::PingPong;
+        return;
+    }
+
+    // Fallback: build cache synchronously (shouldn't happen if pre-caching worked)
+    buildPingPongCache();
+
+    pingPongFrameIndex_ = 0;
+    pingPongStartTime_ = std::chrono::steady_clock::now();
+    state_ = PlaybackState::PingPong;
+}
+
+void PlaybackController::buildPingPongCache() {
     // Generate the ping-pong frame sequence
     double fps = videoDecoder_->getFrameRate();
     pingPongFrames_ = PlaybackScheduleCalculator::generatePingPongFrameSequence(
@@ -666,13 +791,58 @@ void PlaybackController::startPingPong() {
         }
     }
 
-    pingPongFrameIndex_ = 0;
-    pingPongStartTime_ = std::chrono::steady_clock::now();
+    pingPongCacheReady_ = true;
+}
 
-    state_ = PlaybackState::PingPong;
+void PlaybackController::startPingPongCacheAsync() {
+    // Use a separate VideoDecoder instance to build the cache in background
+    // so the main decode worker can continue feeding the frame queue
+    pingPongCacheReady_ = false;
+
+    // Generate the ping-pong frame sequence (lightweight, can do on main thread)
+    double fps = videoDecoder_->getFrameRate();
+    pingPongFrames_ = PlaybackScheduleCalculator::generatePingPongFrameSequence(
+        currentSchedule_.pingPongDuration, fps);
+
+    int64_t maxFrame = 0;
+    for (int64_t f : pingPongFrames_) {
+        if (f > maxFrame) maxFrame = f;
+    }
+
+    // Get video info for the background thread
+    std::string videoPath = preloadingRequest_.videoPath;
+    int w = videoDecoder_->getWidth();
+    int h = videoDecoder_->getHeight();
+    size_t frameSize = static_cast<size_t>(w) * h * 4;
+
+    pingPongCacheThread_ = std::thread([this, videoPath, w, h, frameSize, maxFrame]() {
+        // Open a separate decoder for caching
+        auto cacheDecoder = std::make_unique<VideoDecoder>();
+        if (!cacheDecoder->open(videoPath)) {
+            // Failed — fallback will happen synchronously in startPingPong
+            return;
+        }
+
+        std::vector<std::vector<uint8_t>> cache(maxFrame + 1);
+        for (int64_t i = 0; i <= maxFrame; ++i) {
+            cache[i].resize(frameSize);
+            if (!cacheDecoder->getNextFrame(cache[i].data(), w, h)) {
+                std::fill(cache[i].begin(), cache[i].end(), 0);
+            }
+        }
+
+        cacheDecoder->close();
+
+        // Transfer cache to the controller
+        pingPongFrameCache_ = std::move(cache);
+        pingPongCacheReady_.store(true);
+    });
 }
 
 void PlaybackController::resumeDefaultPlayback() {
+    // Stop the decode worker first (it may still be running with the custom decoder)
+    decodeWorker_->stop();
+
     // Close custom video decoder
     videoDecoder_->close();
 
@@ -682,32 +852,36 @@ void PlaybackController::resumeDefaultPlayback() {
     if (defaultPreloader_->isReady() && !defaultPreloader_->hasFailed()) {
         PreloadResult result = defaultPreloader_->takeResult();
 
-        // Reset the frame queue
-        const auto& config = configManager_->getConfig();
-        frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
+        // Verify the result actually has a valid decoder (may have been taken already)
+        if (result.decoder) {
+            // Reset the frame queue
+            const auto& config = configManager_->getConfig();
+            frameQueue_ = std::make_unique<FrameQueue>(config.buffer.queueCapacity);
 
-        // Transfer pre-decoded frames into the queue
-        for (auto& frame : result.frames) {
-            frameQueue_->push(std::move(frame));
+            // Transfer pre-decoded frames into the queue
+            for (auto& frame : result.frames) {
+                frameQueue_->push(std::move(frame));
+            }
+
+            // Transfer the opened decoder
+            defaultVideoDecoder_ = std::move(result.decoder);
+
+            double fps = defaultVideoDecoder_->getFrameRate();
+            if (fps > 0) frameDuration_ = 1.0 / fps;
+
+            int w = defaultVideoDecoder_->getWidth();
+            int h = defaultVideoDecoder_->getHeight();
+            frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
+
+            // Start decode worker with default decoder (looping)
+            decodeWorker_->setLooping(true);
+            decodeWorker_->start(defaultVideoDecoder_.get(), frameQueue_.get());
+
+            state_ = PlaybackState::PlayingDefault;
+            lastFrameTime_ = std::chrono::steady_clock::now();
+            return;
         }
-
-        // Transfer the opened decoder
-        defaultVideoDecoder_ = std::move(result.decoder);
-
-        double fps = defaultVideoDecoder_->getFrameRate();
-        if (fps > 0) frameDuration_ = 1.0 / fps;
-
-        int w = defaultVideoDecoder_->getWidth();
-        int h = defaultVideoDecoder_->getHeight();
-        frameBuffer_.resize(static_cast<size_t>(w) * h * 4);
-
-        // Start decode worker with default decoder (looping)
-        decodeWorker_->setLooping(true);
-        decodeWorker_->start(defaultVideoDecoder_.get(), frameQueue_.get());
-
-        state_ = PlaybackState::PlayingDefault;
-        lastFrameTime_ = std::chrono::steady_clock::now();
-        return;
+        // If decoder is null, result was already consumed — fall through
     }
 
     // If preloader is still working, enter waiting state

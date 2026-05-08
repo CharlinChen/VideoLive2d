@@ -6,6 +6,7 @@
 #include <atomic>
 #include <vector>
 #include <chrono>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -73,6 +74,8 @@ private:
     bool shouldTransitionNow();
     void startCustomVideo(const PlayRequest& request);
     void startPingPong();
+    void buildPingPongCache();
+    void startPingPongCacheAsync();
     void resumeDefaultPlayback();
 
     // Audio helpers
@@ -115,6 +118,7 @@ private:
     int currentLoop_ = 0;
     double customElapsedTime_ = 0.0;
     std::chrono::steady_clock::time_point customStartTime_;
+    bool customEndApproaching_ = false;
 
     // Ping-pong tracking
     std::vector<int64_t> pingPongFrames_;
@@ -122,12 +126,19 @@ private:
     size_t pingPongFrameIndex_ = 0;
     std::chrono::steady_clock::time_point pingPongStartTime_;
 
+    // Ping-pong pre-caching
+    std::thread pingPongCacheThread_;
+    std::atomic<bool> pingPongCacheReady_{false};
+
     // Frame timing
     std::chrono::steady_clock::time_point lastFrameTime_;
     double frameDuration_ = 1.0 / 30.0; // seconds per frame
 
     // Default video loop tracking
     bool defaultVideoAtEnd_ = false;
+
+    // Wait mode: preload started before loop end
+    bool waitPreloadStarted_ = false;
 
     // Transition mode from config
     TransitionMode transitionMode_ = TransitionMode::Immediate;

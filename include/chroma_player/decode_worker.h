@@ -36,6 +36,9 @@ public:
 
     bool isRunning() const;
 
+    // Check if a loop just completed (and reset the flag)
+    bool didLoopComplete();
+
 private:
     void threadFunc();
 
@@ -53,6 +56,9 @@ private:
 
     // Frame index counter for debugging
     int64_t frameIndex_ = 0;
+
+    // Loop completion notification
+    std::atomic<bool> loopCompleted_{false};
 };
 
 } // namespace chroma_player

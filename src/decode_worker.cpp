@@ -64,6 +64,10 @@ bool DecodeWorker::isRunning() const {
     return running_.load();
 }
 
+bool DecodeWorker::didLoopComplete() {
+    return loopCompleted_.exchange(false);
+}
+
 void DecodeWorker::threadFunc() {
     while (running_.load()) {
         // Check for decoder switch request
@@ -108,6 +112,7 @@ void DecodeWorker::threadFunc() {
 
         if (!decoded) {
             // End of video
+            loopCompleted_.store(true);
             if (looping_.load()) {
                 // Seek back to beginning for loop
                 decoder_->seekToFrame(0);
